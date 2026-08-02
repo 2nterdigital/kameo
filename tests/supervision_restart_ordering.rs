@@ -73,11 +73,7 @@ struct Crash;
 impl Message<Crash> for RestartOrderWorker {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        _: Crash,
-        _: &mut Context<Self, Self::Reply>,
-    ) -> Self::Reply {
+    async fn handle(&mut self, _: Crash, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         panic!("intentional panic to exercise supervised restart ordering");
     }
 }

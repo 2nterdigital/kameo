@@ -2998,6 +2998,81 @@ mod test {
         }
     }
 
+    #[test]
+    fn new_incarnation_keeps_mailbox_closed_until_lifecycle_is_published() {
+        use std::{
+            sync::{Barrier, mpsc},
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let (mailbox_tx, _mailbox_rx) = crate::mailbox::bounded::<Panicker>(1);
+        let (abort_handle, _abort_registration) = AbortHandle::new_pair();
+        let actor_ref = ActorRef::new(
+            ActorId::generate(),
+            mailbox_tx,
+            abort_handle,
+            Links::default(),
+            Arc::new(SetOnce::new()),
+            Arc::new(SetOnce::new()),
+        );
+        actor_ref.inner.mailbox_sender.stop_accepting();
+
+        let lifecycle_guard = actor_ref
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let barrier = Arc::new(Barrier::new(2));
+        let (completed_tx, completed_rx) = mpsc::sync_channel(1);
+        let worker_ref = actor_ref.clone();
+        let worker_barrier = Arc::clone(&barrier);
+        let worker = thread::spawn(move || {
+            worker_barrier.wait();
+
+            let (abort_handle, _abort_registration) = AbortHandle::new_pair();
+            let _new_ref = worker_ref.new_incarnation(
+                abort_handle,
+                Arc::new(SetOnce::new()),
+                Arc::new(SetOnce::new()),
+            );
+            completed_tx.send(()).unwrap();
+        });
+
+        barrier.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let reopened_while_lifecycle_was_locked = loop {
+            if actor_ref.inner.mailbox_sender.is_accepting() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+        let still_blocked = matches!(completed_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        drop(lifecycle_guard);
+
+        let completed_after_publication = completed_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let worker_finished = worker.join().is_ok();
+
+        assert!(
+            still_blocked,
+            "new_incarnation completed while the lifecycle mutex was held"
+        );
+        assert!(
+            !reopened_while_lifecycle_was_locked,
+            "mailbox admission reopened before lifecycle publication completed"
+        );
+        assert!(
+            completed_after_publication,
+            "new_incarnation did not complete after lifecycle publication was unblocked"
+        );
+        assert!(worker_finished, "new_incarnation worker panicked");
+    }
+
     #[tokio::test]
     async fn startup_panic_no_deadlock() {
         let aref = Panicker::spawn(PanicConfig {

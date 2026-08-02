@@ -105,16 +105,19 @@ where
         startup_result: Arc<SetOnce<Result<(), PanicError>>>,
         shutdown_result: Arc<SetOnce<Result<ActorStopReason, PanicError>>>,
     ) -> Self {
+        {
+            let mut lifecycle = self
+                .inner
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *lifecycle = ActorLifecycle {
+                abort_handle,
+                startup_result,
+                shutdown_result,
+            };
+        }
         self.inner.mailbox_sender.start_accepting();
-        *self
-            .inner
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ActorLifecycle {
-            abort_handle,
-            startup_result,
-            shutdown_result,
-        };
 
         ActorRef {
             inner: Arc::clone(&self.inner),

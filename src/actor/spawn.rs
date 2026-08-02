@@ -88,6 +88,27 @@ impl<A: Actor> PreparedActor<A> {
         }
     }
 
+    pub(crate) fn new_incarnation(
+        logical_ref: &ActorRef<A>,
+        mailbox_rx: MailboxReceiver<A>,
+    ) -> Self {
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        let startup_result = Arc::new(SetOnce::new());
+        let shutdown_result = Arc::new(SetOnce::new());
+        let actor_ref = logical_ref.new_incarnation(abort_handle, startup_result, shutdown_result);
+
+        #[cfg(feature = "console")]
+        let monitor = crate::console::registry::register_or_get(&actor_ref);
+
+        PreparedActor {
+            actor_ref,
+            mailbox_rx,
+            abort_registration,
+            #[cfg(feature = "console")]
+            monitor,
+        }
+    }
+
     /// Returns a reference to the [`ActorRef`], which can be used to send messages to the actor.
     ///
     /// The `ActorRef` can be used for interaction before the actor starts processing its event loop.
@@ -229,6 +250,7 @@ where
         );
 
         let actor_ref = actor_ref.into_downgrade();
+        let lifecycle = actor_ref.lifecycle();
 
         match start_res {
             Ok(actor) => {
@@ -241,7 +263,7 @@ where
                     abortable_actor_loop(
                         &mut state,
                         &mut mailbox_rx,
-                        &actor_ref.startup_result,
+                        &lifecycle.startup_result,
                         startup_finished,
                         #[cfg(feature = "console")]
                         &monitor,
@@ -303,7 +325,7 @@ where
 
                 match on_stop_res {
                     Ok(()) => {
-                        actor_ref
+                        lifecycle
                             .shutdown_result
                             .set(Ok(reason.clone()))
                             .expect("nothing else should set the shutdown result");
@@ -311,7 +333,7 @@ where
                     Err(err) => {
                         invoke_actor_error_hook(&err);
 
-                        actor_ref
+                        lifecycle
                             .shutdown_result
                             .set(Err(err))
                             .expect("nothing else should set the shutdown result");
@@ -327,7 +349,7 @@ where
                 Ok((actor, reason))
             }
             Err(err) => {
-                actor_ref
+                lifecycle
                     .startup_result
                     .set(Err(err.clone()))
                     .expect("nothing should set the startup result");
@@ -345,7 +367,7 @@ where
 
                 unregister_actor(&id).await;
 
-                actor_ref
+                lifecycle
                     .shutdown_result
                     .set(Err(err.clone()))
                     .expect("nothing should set the startup result");

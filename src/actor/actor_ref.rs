@@ -2,7 +2,7 @@ use std::{
     cell::Cell,
     cmp, fmt,
     hash::{Hash, Hasher},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -60,10 +60,15 @@ pub struct ActorRef<A: Actor> {
 struct ActorRefInner<A: Actor> {
     id: ActorId,
     mailbox_sender: MailboxSender<A>,
-    abort_handle: AbortHandle,
     links: Links,
-    startup_result: Arc<SetOnce<Result<(), PanicError>>>,
-    shutdown_result: Arc<SetOnce<Result<ActorStopReason, PanicError>>>,
+    lifecycle: Arc<Mutex<ActorLifecycle>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActorLifecycle {
+    pub(crate) abort_handle: AbortHandle,
+    pub(crate) startup_result: Arc<SetOnce<Result<(), PanicError>>>,
+    pub(crate) shutdown_result: Arc<SetOnce<Result<ActorStopReason, PanicError>>>,
 }
 
 impl<A> ActorRef<A>
@@ -83,13 +88,46 @@ where
             inner: Arc::new(ActorRefInner {
                 id,
                 mailbox_sender: mailbox,
-                abort_handle,
                 links,
-                startup_result,
-                shutdown_result,
+                lifecycle: Arc::new(Mutex::new(ActorLifecycle {
+                    abort_handle,
+                    startup_result,
+                    shutdown_result,
+                })),
             }),
             default_reply_timeout: None,
         }
+    }
+
+    pub(crate) fn new_incarnation(
+        &self,
+        abort_handle: AbortHandle,
+        startup_result: Arc<SetOnce<Result<(), PanicError>>>,
+        shutdown_result: Arc<SetOnce<Result<ActorStopReason, PanicError>>>,
+    ) -> Self {
+        self.inner.mailbox_sender.start_accepting();
+        *self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ActorLifecycle {
+            abort_handle,
+            startup_result,
+            shutdown_result,
+        };
+
+        ActorRef {
+            inner: Arc::clone(&self.inner),
+            default_reply_timeout: self.default_reply_timeout,
+        }
+    }
+
+    fn lifecycle(&self) -> ActorLifecycle {
+        self.inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Returns a reference to the actor's links.
@@ -238,11 +276,9 @@ where
             id: self.inner.id,
             inner: Arc::downgrade(&self.inner),
             mailbox_sender: self.inner.mailbox_sender.downgrade(),
-            abort_handle: self.inner.abort_handle.clone(),
             default_reply_timeout: self.default_reply_timeout,
             links: self.inner.links.clone(),
-            startup_result: self.inner.startup_result.clone(),
-            shutdown_result: self.inner.shutdown_result.clone(),
+            lifecycle: Arc::clone(&self.inner.lifecycle),
         }
     }
 
@@ -304,7 +340,7 @@ where
     /// Note: If the actor is in the middle of processing a message, it will abort processing of that message.
     #[inline]
     pub fn kill(&self) {
-        self.inner.abort_handle.abort()
+        self.lifecycle().abort_handle.abort()
     }
 
     /// Returns the startup result if the actor has finished starting up, or `None` if startup
@@ -350,7 +386,7 @@ where
     where
         A::Error: Clone,
     {
-        match self.inner.startup_result.get()? {
+        match self.lifecycle().startup_result.get()? {
             Ok(()) => Some(Ok(())),
             Err(err) => Some(Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -403,7 +439,7 @@ where
     where
         F: FnOnce(Result<(), HookError<&A::Error>>) -> R,
     {
-        match self.inner.startup_result.get()? {
+        match self.lifecycle().startup_result.get()? {
             Ok(()) => Some(f(Ok(()))),
             Err(err) => Some(handle_hook_panic(f, err)),
         }
@@ -456,7 +492,7 @@ where
     where
         A::Error: Clone,
     {
-        match self.inner.shutdown_result.get()? {
+        match self.lifecycle().shutdown_result.get()? {
             Ok(reason) => Some(Ok(reason.clone())),
             Err(err) => Some(Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -512,7 +548,7 @@ where
     where
         F: FnOnce(Result<&ActorStopReason, HookError<&A::Error>>) -> R,
     {
-        match self.inner.shutdown_result.get()? {
+        match self.lifecycle().shutdown_result.get()? {
             Ok(reason) => Some(f(Ok(reason))),
             Err(err) => Some(handle_hook_panic(f, err)),
         }
@@ -556,7 +592,7 @@ where
     /// ```
     #[inline]
     pub async fn wait_for_startup(&self) {
-        self.inner.startup_result.wait().await;
+        self.lifecycle().startup_result.wait().await;
     }
 
     /// Waits for the actor to finish startup, returning the startup result with a clone of the error.
@@ -596,7 +632,7 @@ where
     where
         A::Error: Clone,
     {
-        match self.inner.startup_result.wait().await {
+        match self.lifecycle().startup_result.wait().await {
             Ok(()) => Ok(()),
             Err(err) => Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -643,7 +679,7 @@ where
     where
         F: FnOnce(Result<(), HookError<&A::Error>>) -> R,
     {
-        match self.inner.startup_result.wait().await {
+        match self.lifecycle().startup_result.wait().await {
             Ok(()) => f(Ok(())),
             Err(err) => handle_hook_panic(f, err),
         }
@@ -733,7 +769,7 @@ where
         A::Error: Clone,
     {
         self.inner.mailbox_sender.closed().await;
-        match self.inner.shutdown_result.wait().await {
+        match self.lifecycle().shutdown_result.wait().await {
             Ok(reason) => Ok(reason.clone()),
             Err(err) => Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -814,7 +850,7 @@ where
         F: FnOnce(Result<&ActorStopReason, HookError<&A::Error>>) -> R,
     {
         self.inner.mailbox_sender.closed().await;
-        match self.inner.shutdown_result.wait().await {
+        match self.lifecycle().shutdown_result.wait().await {
             Ok(reason) => f(Ok(reason)),
             Err(err) => handle_hook_panic(f, err),
         }
@@ -2165,14 +2201,19 @@ pub struct WeakActorRef<A: Actor> {
     /// own lifecycle task holds a `WeakActorRef` and still needs them during teardown, after
     /// the last strong handle may already be gone.
     mailbox_sender: WeakMailboxSender<A>,
-    abort_handle: AbortHandle,
     default_reply_timeout: Option<Duration>,
     pub(crate) links: Links,
-    pub(crate) startup_result: Arc<SetOnce<Result<(), PanicError>>>,
-    pub(crate) shutdown_result: Arc<SetOnce<Result<ActorStopReason, PanicError>>>,
+    lifecycle: Arc<Mutex<ActorLifecycle>>,
 }
 
 impl<A: Actor> WeakActorRef<A> {
+    pub(crate) fn lifecycle(&self) -> ActorLifecycle {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Returns the actor identifier.
     pub fn id(&self) -> ActorId {
         self.id
@@ -2181,7 +2222,7 @@ impl<A: Actor> WeakActorRef<A> {
     /// Returns whether the actor is currently alive.
     #[inline]
     pub fn is_alive(&self) -> bool {
-        !self.shutdown_result.initialized()
+        !self.lifecycle().shutdown_result.initialized()
     }
 
     /// Tries to convert a `WeakActorRef` into a [`ActorRef`]. This will return `Some`
@@ -2225,7 +2266,7 @@ impl<A: Actor> WeakActorRef<A> {
     /// See [`ActorRef::kill`] for full details on behavior.
     #[inline]
     pub fn kill(&self) {
-        self.abort_handle.abort()
+        self.lifecycle().abort_handle.abort()
     }
 
     /// Waits for the actor to finish startup and become ready to process messages.
@@ -2233,7 +2274,7 @@ impl<A: Actor> WeakActorRef<A> {
     /// See [`ActorRef::wait_for_startup`] for full details and examples.
     #[inline]
     pub async fn wait_for_startup(&self) {
-        self.startup_result.wait().await;
+        self.lifecycle().startup_result.wait().await;
     }
 
     /// Waits for the actor to finish startup, returning the startup result with a clone of the error.
@@ -2243,7 +2284,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         A::Error: Clone,
     {
-        match self.startup_result.wait().await {
+        match self.lifecycle().startup_result.wait().await {
             Ok(()) => Ok(()),
             Err(err) => Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -2258,7 +2299,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         F: FnOnce(Result<(), HookError<&A::Error>>) -> R,
     {
-        match self.startup_result.wait().await {
+        match self.lifecycle().startup_result.wait().await {
             Ok(()) => f(Ok(())),
             Err(err) => handle_hook_panic(f, err),
         }
@@ -2272,7 +2313,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         A::Error: Clone,
     {
-        match self.startup_result.get()? {
+        match self.lifecycle().startup_result.get()? {
             Ok(()) => Some(Ok(())),
             Err(err) => Some(Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -2288,7 +2329,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         F: FnOnce(Result<(), HookError<&A::Error>>) -> R,
     {
-        match self.startup_result.get()? {
+        match self.lifecycle().startup_result.get()? {
             Ok(()) => Some(f(Ok(()))),
             Err(err) => Some(handle_hook_panic(f, err)),
         }
@@ -2299,7 +2340,7 @@ impl<A: Actor> WeakActorRef<A> {
     /// See [`ActorRef::wait_for_shutdown`] for full details and examples.
     #[inline]
     pub async fn wait_for_shutdown(&self) {
-        self.shutdown_result.wait().await;
+        self.lifecycle().shutdown_result.wait().await;
     }
 
     /// Waits for the actor to finish shutdown, returning the shutdown result with a clone of the error.
@@ -2309,7 +2350,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         A::Error: Clone,
     {
-        match self.shutdown_result.wait().await {
+        match self.lifecycle().shutdown_result.wait().await {
             Ok(reason) => Ok(reason.clone()),
             Err(err) => Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -2324,7 +2365,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         F: FnOnce(Result<&ActorStopReason, HookError<&A::Error>>) -> R,
     {
-        match self.shutdown_result.wait().await {
+        match self.lifecycle().shutdown_result.wait().await {
             Ok(reason) => f(Ok(reason)),
             Err(err) => handle_hook_panic(f, err),
         }
@@ -2338,7 +2379,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         A::Error: Clone,
     {
-        match self.shutdown_result.get()? {
+        match self.lifecycle().shutdown_result.get()? {
             Ok(reason) => Some(Ok(reason.clone())),
             Err(err) => Some(Err(err
                 .with_downcast_ref(|err: &A::Error| HookError::Error(err.clone()))
@@ -2354,7 +2395,7 @@ impl<A: Actor> WeakActorRef<A> {
     where
         F: FnOnce(Result<&ActorStopReason, HookError<&A::Error>>) -> R,
     {
-        match self.shutdown_result.get()? {
+        match self.lifecycle().shutdown_result.get()? {
             Ok(reason) => Some(f(Ok(reason))),
             Err(err) => Some(handle_hook_panic(f, err)),
         }
@@ -2481,11 +2522,9 @@ impl<A: Actor> Clone for WeakActorRef<A> {
             id: self.id,
             inner: self.inner.clone(),
             mailbox_sender: self.mailbox_sender.clone(),
-            abort_handle: self.abort_handle.clone(),
             default_reply_timeout: self.default_reply_timeout,
             links: self.links.clone(),
-            startup_result: self.startup_result.clone(),
-            shutdown_result: self.shutdown_result.clone(),
+            lifecycle: Arc::clone(&self.lifecycle),
         }
     }
 }

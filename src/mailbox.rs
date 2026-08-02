@@ -332,6 +332,11 @@ impl<A: Actor> MailboxSender<A> {
         self.accepting.store(false, Ordering::Relaxed);
     }
 
+    /// Reopens user-message admission for the next supervised incarnation sharing this mailbox.
+    pub(crate) fn start_accepting(&self) {
+        self.accepting.store(true, Ordering::Relaxed);
+    }
+
     /// Returns `true` if senders belong to the same channel.
     ///
     /// See tokio's [`mpsc::Sender::same_channel`] and [`mpsc::UnboundedSender::same_channel`] docs for more info.

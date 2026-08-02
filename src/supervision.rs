@@ -647,11 +647,15 @@ impl<'a, S: Actor, C: Actor> SupervisedActorBuilder<'a, S, C> {
             restart_tracker.clone(),
             parent_shutdown.clone(),
         );
+        let prepared =
+            PreparedActor::new_with(actor_id, (mailbox_tx.clone(), mailbox_rx), links.clone());
+        let logical_ref = prepared.actor_ref().clone();
+        let args_factory = Arc::new(self.args_factory);
+        let args = args_factory.get();
         let factory = Arc::new(new_factory(
-            actor_id,
-            mailbox_tx.clone(),
             links.clone(),
-            self.args_factory,
+            Arc::clone(&args_factory),
+            logical_ref.clone(),
             in_thread,
         ));
         let shutdown = Arc::new(Box::new({
@@ -675,21 +679,25 @@ impl<'a, S: Actor, C: Actor> SupervisedActorBuilder<'a, S, C> {
             restart_tracker,
         };
         self.supervisor_ref.link_child(actor_id, &links, spec).await;
-        *(*factory)(Box::new(mailbox_rx)).await.downcast().unwrap()
+        if in_thread {
+            prepared.spawn_in_thread(args);
+        } else {
+            prepared.spawn(args);
+        }
+        logical_ref
     }
 }
 
 fn new_factory<C: Actor>(
-    actor_id: ActorId,
-    mailbox_tx: MailboxSender<C>,
     links: Links,
-    args_factory: SupervisorFactory<C::Args>,
+    args_factory: Arc<SupervisorFactory<C::Args>>,
+    logical_ref: ActorRef<C>,
     in_thread: bool,
 ) -> SpawnFactory {
     Box::new(move |rx: Box<dyn Any + Send>| {
         let mailbox_rx = *rx.downcast::<MailboxReceiver<C>>().unwrap();
-        let mailbox_tx = mailbox_tx.clone();
         let links = links.clone();
+        let logical_ref = logical_ref.clone();
         let args = args_factory.get();
 
         Box::pin(async move {
@@ -703,7 +711,7 @@ fn new_factory<C: Actor>(
                 // left by a previous supervisor shutdown.
                 inner.parent_shutdown.store(false, Ordering::Release);
             }
-            let prepared = PreparedActor::new_with(actor_id, (mailbox_tx, mailbox_rx), links);
+            let prepared = PreparedActor::new_incarnation(&logical_ref, mailbox_rx);
             let actor_ref = prepared.actor_ref().clone();
             if in_thread {
                 prepared.spawn_in_thread(args);
